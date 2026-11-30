@@ -153,4 +153,37 @@ public interface MixologyConfig extends Config
 	{
 		return true;
 	}
+
+	@ConfigItem(
+		keyName = "previewNextStep",
+		name = "Next step preview",
+		description = "Outline the next step in grey",
+		position = 11
+	)
+	default boolean previewNextStep()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "showStationTicks",
+		name = "Station ticks",
+		description = "Show ticks left on each working station",
+		position = 12
+	)
+	default boolean showStationTicks()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "remakeWrongPotions",
+		name = "Remake wrong potions",
+		description = "Guide a replacement for potions processed in the wrong station",
+		position = 13
+	)
+	default boolean remakeWrongPotions()
+	{
+		return true;
+	}
 }

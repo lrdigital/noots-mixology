@@ -7,12 +7,14 @@ import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import javax.inject.Inject;
 import javax.inject.Provider;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
+import net.runelite.api.GameState;
 import net.runelite.api.Item;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.ObjectComposition;
@@ -92,6 +94,9 @@ public class MixologyPlugin extends Plugin
 	private MixologyLabOverlay labOverlay;
 
 	@Inject
+	private HdWorldMarkers hdWorldMarkers;
+
+	@Inject
 	private MixologyScreenFlashOverlay screenFlashOverlay;
 
 	@Inject
@@ -126,6 +131,14 @@ public class MixologyPlugin extends Plugin
 	 * inside the lab), so keep watching for its target order.
 	 */
 	private boolean digweedArmed;
+	// collected potion, ignored until the vessel varbit clears
+	private int collectedVessel;
+	// last potion per station, and whether it was the wrong station
+	private final int[] stationPotions = new int[3];
+	private final boolean[] stationWrong = new boolean[3];
+	private final java.util.Map<MixPotion, Integer> wrongFinished = new java.util.HashMap<>();
+	private int nearestBusyStation;
+	private boolean atBusyStation;
 
 	private static boolean take(java.util.Map<MixPotion, Integer> counts, MixPotion p)
 	{
@@ -156,6 +169,228 @@ public class MixologyPlugin extends Plugin
 		return 0;
 	}
 
+	private void trackProcessing(int slot, int station, int value)
+	{
+		int last = stationPotions[slot];
+		stationPotions[slot] = value;
+		if (last == 0 && value != 0)
+		{
+			MixPotion p = MixPotion.fromVarbit(value);
+			stationWrong[slot] = p != null && !isOrdered(p, station);
+		}
+		else if (last != 0 && value == 0 && stationWrong[slot])
+		{
+			stationWrong[slot] = false;
+			MixPotion p = MixPotion.fromVarbit(last);
+			if (p != null)
+			{
+				wrongFinished.merge(p, 1, Integer::sum);
+				log.debug("{} was processed in the wrong station", p);
+			}
+		}
+	}
+
+	private boolean isOrdered(MixPotion potion, int station)
+	{
+		for (MixologyState.Order order : state.getOrders())
+		{
+			if (order.getPotion() == potion && MixologyObjects.stationForModifier(order.getModifier()) == station)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private void findNearestBusyStation(List<int[]> stationContents)
+	{
+		nearestBusyStation = 0;
+		atBusyStation = false;
+		Player player = client.getLocalPlayer();
+		if (player == null)
+		{
+			return;
+		}
+		WorldPoint at = player.getWorldLocation();
+		int nearestDistance = Integer.MAX_VALUE;
+		for (int[] entry : stationContents)
+		{
+			net.runelite.api.TileObject station = labObjects.get(entry[0]);
+			if (station == null)
+			{
+				continue;
+			}
+			int distance = station.getWorldLocation().distanceTo(at);
+			if (distance < nearestDistance)
+			{
+				nearestBusyStation = entry[0];
+				nearestDistance = distance;
+			}
+		}
+		atBusyStation = nearestDistance <= 2;
+	}
+
+	private static boolean isBusy(List<int[]> stationContents, int station)
+	{
+		for (int[] entry : stationContents)
+		{
+			if (entry[0] == station)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static final class Step
+	{
+		MixologyState.LabAction action = MixologyState.LabAction.NONE;
+		int station;
+		// includes this step's potion
+		int stationUses;
+		int stationTarget;
+		MixPotion mixTarget;
+		MixPotion potion;
+	}
+
+	// doesn't modify the inputs
+	private Step pickStep(java.util.Map<MixPotion, Integer> finishedIn,
+		java.util.Map<MixPotion, Integer> unfinishedIn, List<int[]> stationContentsIn, MixPotion vessel)
+	{
+		java.util.Map<MixPotion, Integer> finished = new java.util.HashMap<>(finishedIn);
+		java.util.Map<MixPotion, Integer> unfinished = new java.util.HashMap<>(unfinishedIn);
+		List<int[]> stationContents = new ArrayList<>(stationContentsIn);
+		Step step = new Step();
+
+		// cover MAKE orders in ranked sequence
+		MixPotion stationPotion = null;
+		int inProgressStation = 0;
+		MixPotion inProgressPotion = null;
+		MixPotion vesselCollect = null;
+		int makeCount = 0;
+		int finishedCovered = 0;
+		List<Integer> unfinishedStations = new ArrayList<>();
+		for (MixologyState.Order order : state.getOrders())
+		{
+			if (!order.isMake())
+			{
+				continue;
+			}
+			makeCount++;
+			MixPotion p = order.getPotion();
+			if (take(finished, p))
+			{
+				finishedCovered++;
+				continue;
+			}
+			unfinishedStations.add(MixologyObjects.stationForModifier(order.getModifier()));
+			int stationId = takeStation(stationContents, p);
+			if (stationId != 0)
+			{
+				if (inProgressStation == 0 || stationId == nearestBusyStation)
+				{
+					inProgressStation = stationId;
+					inProgressPotion = p;
+				}
+				continue;
+			}
+			if (vessel == p)
+			{
+				vessel = null;
+				vesselCollect = p;
+				continue;
+			}
+			if (take(unfinished, p))
+			{
+				// THIS order's station, so a second identical potion is
+				// guided to the second order's (possibly different) station
+				int station = MixologyObjects.stationForModifier(order.getModifier());
+				if (step.stationTarget == 0 && !isBusy(stationContentsIn, station))
+				{
+					step.stationTarget = station;
+					stationPotion = p;
+				}
+				continue;
+			}
+			if (step.mixTarget == null)
+			{
+				step.mixTarget = p;
+			}
+		}
+
+		// single-action queue, in natural gameplay order
+		if (atBusyStation && inProgressStation != 0 && inProgressStation == nearestBusyStation)
+		{
+			step.action = MixologyState.LabAction.ATTEND_STATION;
+			step.station = inProgressStation;
+			step.potion = inProgressPotion;
+		}
+		else if (vesselCollect != null)
+		{
+			step.action = MixologyState.LabAction.COLLECT_VESSEL;
+			step.potion = vesselCollect;
+		}
+		else if (step.mixTarget != null)
+		{
+			step.action = MixologyState.LabAction.MIX;
+			step.potion = step.mixTarget;
+		}
+		else if (step.stationTarget != 0)
+		{
+			step.action = MixologyState.LabAction.USE_STATION;
+			step.station = step.stationTarget;
+			step.potion = stationPotion;
+		}
+		else if (inProgressStation != 0)
+		{
+			step.action = MixologyState.LabAction.ATTEND_STATION;
+			step.station = inProgressStation;
+			step.potion = inProgressPotion;
+		}
+		else if (makeCount > 0 && finishedCovered == makeCount)
+		{
+			step.action = MixologyState.LabAction.DEPOSIT;
+		}
+		for (int station : unfinishedStations)
+		{
+			if (station == step.station && station != 0)
+			{
+				step.stationUses++;
+			}
+		}
+		return step;
+	}
+
+	// modifies the given tallies
+	private Step nextStep(Step step, java.util.Map<MixPotion, Integer> finished,
+		java.util.Map<MixPotion, Integer> unfinished, List<int[]> stationContents, MixPotion vessel)
+	{
+		if (step.potion == null)
+		{
+			return new Step();
+		}
+		switch (step.action)
+		{
+			case MIX:
+				vessel = step.potion;
+				break;
+			case COLLECT_VESSEL:
+				vessel = null;
+				unfinished.merge(step.potion, 1, Integer::sum);
+				break;
+			case USE_STATION:
+				take(unfinished, step.potion);
+				stationContents.add(new int[]{step.station, step.potion.ordinal()});
+				break;
+			case ATTEND_STATION:
+				takeStation(stationContents, step.potion);
+				finished.merge(step.potion, 1, Integer::sum);
+				break;
+			default:
+		}
+		return pickStep(finished, unfinished, stationContents, vessel);
+	}
+
 	@Override
 	protected void startUp() throws Exception
 	{
@@ -163,6 +398,7 @@ public class MixologyPlugin extends Plugin
 		overlayManager.add(digweedOverlay);
 		overlayManager.add(labOverlay);
 		overlayManager.add(screenFlashOverlay);
+		hdWorldMarkers.startUp();
 		panel = panelProvider.get();
 		panel.startAutoRefresh();
 		navButton = NavigationButton.builder()
@@ -182,6 +418,7 @@ public class MixologyPlugin extends Plugin
 		overlayManager.remove(digweedOverlay);
 		overlayManager.remove(labOverlay);
 		overlayManager.remove(screenFlashOverlay);
+		hdWorldMarkers.shutDown();
 		labObjects.clear();
 		if (panel != null)
 		{
@@ -229,6 +466,14 @@ public class MixologyPlugin extends Plugin
 			return;
 		}
 		boolean hadDigweed = inventoryItems.contains(ItemID.MM_LAB_SPECIAL_HERB);
+		int vesselValue = client.getVarbitValue(VarbitID.MM_LAB_VESSEL_READY);
+		MixPotion vessel = MixPotion.fromVarbit(vesselValue);
+		int vesselHeld = vessel == null ? 0 : Collections.frequency(inventoryItems, vessel.getUnfinishedItemId());
+		java.util.Map<MixPotion, Integer> wrongHeld = new java.util.HashMap<>();
+		for (MixPotion p : wrongFinished.keySet())
+		{
+			wrongHeld.put(p, Collections.frequency(inventoryItems, p.getFinishedItemId()));
+		}
 		inventoryItems.clear();
 		ItemContainer container = event.getItemContainer();
 		if (container != null)
@@ -249,6 +494,20 @@ public class MixologyPlugin extends Plugin
 			digweedArmed = true;
 			log.debug("digweed left inventory in the lab, arming target-order watch");
 		}
+		if (vessel != null && Collections.frequency(inventoryItems, vessel.getUnfinishedItemId()) > vesselHeld)
+		{
+			collectedVessel = vesselValue;
+		}
+		// the finished potion can arrive after its station empties
+		for (java.util.Map.Entry<MixPotion, Integer> held : wrongHeld.entrySet())
+		{
+			int now = Collections.frequency(inventoryItems, held.getKey().getFinishedItemId());
+			if (now < held.getValue())
+			{
+				wrongFinished.computeIfPresent(held.getKey(), (p, wrong) -> Math.min(wrong, now));
+			}
+		}
+		wrongFinished.values().removeIf(wrong -> wrong == 0);
 		// react instantly (collect -> next lever guidance, no tick lag)
 		computeGuidance();
 	}
@@ -380,6 +639,14 @@ public class MixologyPlugin extends Plugin
 	{
 		// vessel
 		int vesselPotion = client.getVarbitValue(VarbitID.MM_LAB_VESSEL_READY);
+		if (vesselPotion != collectedVessel)
+		{
+			collectedVessel = 0;
+		}
+		else if (vesselPotion != 0)
+		{
+			vesselPotion = 0;
+		}
 		state.setVesselReady(vesselPotion != 0);
 
 		// tally what exists, by form: finished vs unfinished vs in-station
@@ -416,104 +683,49 @@ public class MixologyPlugin extends Plugin
 		// an order also tells us WHICH station is working for it
 		List<int[]> stationContents = new ArrayList<>();
 		int[][] stationVarbits = {
-			{VarbitID.MM_LAB_AGITATOR_POTION, MixologyObjects.STATION_AGITATOR},
-			{VarbitID.MM_LAB_RETORT_POTION, MixologyObjects.STATION_RETORT},
-			{VarbitID.MM_LAB_ALEMBIC_POTION, MixologyObjects.STATION_ALEMBIC},
+			{VarbitID.MM_LAB_AGITATOR_POTION, MixologyObjects.STATION_AGITATOR, VarbitID.MM_AGITATOR_PROGRESS},
+			{VarbitID.MM_LAB_RETORT_POTION, MixologyObjects.STATION_RETORT, VarbitID.MM_RETORT_PROGRESS},
+			{VarbitID.MM_LAB_ALEMBIC_POTION, MixologyObjects.STATION_ALEMBIC, VarbitID.MM_ALEMBIC_PROGRESS},
 		};
-		for (int[] sv : stationVarbits)
+		boolean loggedIn = client.getGameState() == GameState.LOGGED_IN;
+		java.util.Map<Integer, Integer> stationProgress = new java.util.HashMap<>();
+		for (int i = 0; i < stationVarbits.length; i++)
 		{
-			MixPotion p = MixPotion.fromVarbit(client.getVarbitValue(sv[0]));
+			int value = client.getVarbitValue(stationVarbits[i][0]);
+			if (loggedIn)
+			{
+				trackProcessing(i, stationVarbits[i][1], value);
+			}
+			MixPotion p = MixPotion.fromVarbit(value);
 			if (p != null)
 			{
-				stationContents.add(new int[]{sv[1], p.ordinal()});
+				stationContents.add(new int[]{stationVarbits[i][1], p.ordinal()});
+				stationProgress.put(stationVarbits[i][1], client.getVarbitValue(stationVarbits[i][2]));
+			}
+		}
+		state.setStationProgress(stationProgress);
+		if (config.remakeWrongPotions())
+		{
+			for (java.util.Map.Entry<MixPotion, Integer> wrong : wrongFinished.entrySet())
+			{
+				finished.computeIfPresent(wrong.getKey(), (p, have) -> Math.max(0, have - wrong.getValue()));
 			}
 		}
 		MixPotion vessel = MixPotion.fromVarbit(vesselPotion);
 
-		// cover MAKE orders in ranked sequence
-		MixPotion mixTarget = null;
-		int stationTarget = 0;
-		int inProgressStation = 0;
-		boolean vesselCollect = false;
-		int makeCount = 0;
-		int finishedCovered = 0;
-		for (MixologyState.Order order : state.getOrders())
-		{
-			if (!order.isMake())
-			{
-				continue;
-			}
-			makeCount++;
-			MixPotion p = order.getPotion();
-			if (take(finished, p))
-			{
-				finishedCovered++;
-				continue;
-			}
-			int stationId = takeStation(stationContents, p);
-			if (stationId != 0)
-			{
-				if (inProgressStation == 0)
-				{
-					inProgressStation = stationId;
-				}
-				continue;
-			}
-			if (vessel == p)
-			{
-				vessel = null;
-				vesselCollect = true;
-				continue;
-			}
-			if (take(unfinished, p))
-			{
-				// THIS order's station, so a second identical potion is
-				// guided to the second order's (possibly different) station
-				if (stationTarget == 0)
-				{
-					stationTarget = MixologyObjects.stationForModifier(order.getModifier());
-				}
-				continue;
-			}
-			if (mixTarget == null)
-			{
-				mixTarget = p;
-			}
-		}
+		findNearestBusyStation(stationContents);
+		Step step = pickStep(finished, unfinished, stationContents, vessel);
+		MixPotion mixTarget = step.mixTarget;
 		state.setMixTarget(mixTarget);
-		state.setStationTargetId(mixTarget == null ? stationTarget : 0);
+		state.setStationTargetId(mixTarget == null ? step.stationTarget : 0);
+		state.setLabAction(step.action);
+		state.setActionStationId(step.station);
+		state.setActionStationUses(step.stationUses);
 
-		// single-action queue, in natural gameplay order
-		MixologyState.LabAction action;
-		int actionStation = 0;
-		if (vesselCollect)
-		{
-			action = MixologyState.LabAction.COLLECT_VESSEL;
-		}
-		else if (mixTarget != null)
-		{
-			action = MixologyState.LabAction.MIX;
-		}
-		else if (stationTarget != 0)
-		{
-			action = MixologyState.LabAction.USE_STATION;
-			actionStation = stationTarget;
-		}
-		else if (inProgressStation != 0)
-		{
-			action = MixologyState.LabAction.ATTEND_STATION;
-			actionStation = inProgressStation;
-		}
-		else if (makeCount > 0 && finishedCovered == makeCount)
-		{
-			action = MixologyState.LabAction.DEPOSIT;
-		}
-		else
-		{
-			action = MixologyState.LabAction.NONE;
-		}
-		state.setLabAction(action);
-		state.setActionStationId(actionStation);
+		Step next = nextStep(step, finished, unfinished, stationContents, vessel);
+		state.setNextLabAction(next.action);
+		state.setNextActionStationId(next.station);
+		state.setNextMixTarget(next.mixTarget);
 
 		// remaining lever pulls = recipe minus current mixer slots
 		int[] remaining = new int[3];
@@ -560,6 +772,7 @@ public class MixologyPlugin extends Plugin
 			}
 		}
 		state.setQuickActionId(flashStationId);
+		hdWorldMarkers.update();
 	}
 
 	private static int componentIndex(char c)

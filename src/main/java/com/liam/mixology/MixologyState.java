@@ -78,6 +78,18 @@ public class MixologyState
 	 */
 	private int actionStationId;
 
+	// includes the current order
+	private int actionStationUses;
+
+	// by station object id, done at about 19
+	private java.util.Map<Integer, Integer> stationProgress = new java.util.HashMap<>();
+
+	private LabAction nextLabAction = LabAction.NONE;
+
+	private int nextActionStationId;
+
+	private MixPotion nextMixTarget;
+
 	/**
 	 * The next potion to mix at the levers, or null when nothing to mix.
 	 */
