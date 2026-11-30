@@ -92,6 +92,9 @@ public class MixologyPlugin extends Plugin
 	private MixologyLabOverlay labOverlay;
 
 	@Inject
+	private HdWorldMarkers hdWorldMarkers;
+
+	@Inject
 	private MixologyScreenFlashOverlay screenFlashOverlay;
 
 	@Inject
@@ -163,6 +166,7 @@ public class MixologyPlugin extends Plugin
 		overlayManager.add(digweedOverlay);
 		overlayManager.add(labOverlay);
 		overlayManager.add(screenFlashOverlay);
+		hdWorldMarkers.startUp();
 		panel = panelProvider.get();
 		panel.startAutoRefresh();
 		navButton = NavigationButton.builder()
@@ -182,6 +186,7 @@ public class MixologyPlugin extends Plugin
 		overlayManager.remove(digweedOverlay);
 		overlayManager.remove(labOverlay);
 		overlayManager.remove(screenFlashOverlay);
+		hdWorldMarkers.shutDown();
 		labObjects.clear();
 		if (panel != null)
 		{
@@ -560,6 +565,7 @@ public class MixologyPlugin extends Plugin
 			}
 		}
 		state.setQuickActionId(flashStationId);
+		hdWorldMarkers.update();
 	}
 
 	private static int componentIndex(char c)
